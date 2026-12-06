@@ -1,5 +1,6 @@
 import argparse
 import json
+from collections import OrderedDict
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -36,6 +37,11 @@ class KeyframeROIApp:
         self._pending_step_delta: int = 0
         self._step_after_id: str | None = None
         self._is_seeking: bool = False
+
+        # Recently decoded frames, so stepping backward avoids a GOP seek per frame
+        self._frame_cache: OrderedDict[int, object] = OrderedDict()
+        self._cache_max_frames = 48
+        self._back_block = 24
 
         # Canvas scaling state (display <-> rotated frame coordinates)
         self.canvas_w: int = 860
@@ -380,6 +386,7 @@ class KeyframeROIApp:
 
         self.cap = cap
         self.decoder_pos = 0
+        self._frame_cache.clear()
         self.current_video_path = path
         self.video_var.set(path.name)
         self.total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
@@ -412,8 +419,44 @@ class KeyframeROIApp:
         - Otherwise, seek via CAP_PROP_POS_FRAMES and call cap.read().
         """
         assert self.cap is not None
+        cached = self._frame_cache.get(target_idx)
+        if cached is not None:
+            self._frame_cache.move_to_end(target_idx)
+            return True, cached
+
         delta = target_idx - self.decoder_pos
 
+        if delta < 0:
+            return self._read_block_ending_at(target_idx)
+
+        ok, frame = self._read_forward(target_idx, delta)
+        if ok:
+            self._cache_put(target_idx, frame)
+        return ok, frame
+
+    def _cache_put(self, idx: int, frame):
+        self._frame_cache[idx] = frame
+        self._frame_cache.move_to_end(idx)
+        while len(self._frame_cache) > self._cache_max_frames:
+            self._frame_cache.popitem(last=False)
+
+    def _read_block_ending_at(self, target_idx: int):
+        """Decodes a block of frames ending at target_idx with one seek and caches them."""
+        start = max(0, target_idx - self._back_block + 1)
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+        self.decoder_pos = start
+        frame = None
+        for idx in range(start, target_idx + 1):
+            ok, f = self.cap.read()
+            if not ok or f is None:
+                self.decoder_pos = -1  # force a re-seek next time
+                return False, None
+            self.decoder_pos = idx + 1
+            self._cache_put(idx, f)
+            frame = f
+        return True, frame
+
+    def _read_forward(self, target_idx: int, delta: int):
         if delta == 0:
             ok, frame = self.cap.read()
             if ok and frame is not None:
@@ -471,7 +514,14 @@ class KeyframeROIApp:
         if self.cap is None:
             return
         step = self._validate_step()
-        self._pending_step_delta += direction * step
+        if direction < 0:
+            # Backward seeks are slow; accumulating key repeats would keep stepping after release.
+            # Keep at most one pending step so motion stops when the user stops pressing.
+            self._pending_step_delta = direction * step
+        else:
+            if self._pending_step_delta < 0:
+                self._pending_step_delta = 0
+            self._pending_step_delta += direction * step
         if self._step_after_id is None:
             self._step_after_id = self.root.after_idle(self._flush_queued_step)
 
